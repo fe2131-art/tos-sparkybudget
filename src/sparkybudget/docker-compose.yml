@@ -1,0 +1,211 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # SparkyBudget: a personal budgeting app (checking /
+    # credit-card / loan accounts, recurring budgets,
+    # spending trends, dark-themed web UI). Packaged
+    # unmodified from the official codewithcj/sparkybudget
+    # Docker Hub image, version-pinned to the v.21 tag for
+    # amd64 and arm64 (verified from the Docker Hub tag API
+    # 2026-12-17; manifest digest
+    # sha256:92d79495f488e3a35746adc838128c5fd9870f82a23eb021794bdc0dcf1b0d48;
+    # the `latest` tag is the same digest, no newer tag),
+    # not latest. SparkyBudget is AGPL-3.0 licensed (see
+    # upstream-LICENSE.txt; note it carries the short-form
+    # AGPL notice, not the full licence text). One
+    # container, one published port: only the web UI (5000
+    # inside the container) is published, at <NAS>:19458.
+    # No external database: accounts and transactions live
+    # in a single SQLite file (/private/db/SparkyBudget.db)
+    # under the TOS data folder (see below). Login is
+    # required (see the entrypoint wrapper): the documented
+    # default Sparky/Sparky is never used.
+    image: codewithcj/sparkybudget:v.21
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # /private is the app's private folder (upstream
+    # docker-compose mounts ./:/private). It holds the
+    # SQLite database (/private/db/SparkyBudget.db, created
+    # on first start by py_db/init_db.py), the SimpleFin
+    # access URL file (/private/access_url.txt, only when
+    # bank sync is configured), temporary CSV/JSON sync
+    # output (/private/db/csv_temp) and the generated login
+    # credentials (/private/credentials.txt, see the
+    # entrypoint wrapper). Mounting the TOS data folder
+    # keeps everything across restarts and upgrades. An
+    # empty data folder is safe: the app creates the
+    # database directory and the database on first start.
+    # NOTE: the upstream README's "reset the token" steps
+    # say `rm /SparkyBudget/access_url.txt`, but the code
+    # (py_utils/SimpleFinToDB.py) reads and writes
+    # <private>/access_url.txt, i.e. /private/access_url.txt
+    # in this package; the README path is stale.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/private:/private
+    # Web UI only (5000 inside the container) at
+    # <NAS>:19458. This is the only published port.
+    ports:
+      - "19458:5000"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - LOG_LEVEL=INFO
+      # Plain HTTP on a trusted LAN: the app defaults the
+      # session cookie to Secure (USE_SECURE_SESSION_COOKIE
+      # defaults to 1 in SparkyBudget.py), which browsers
+      # refuse to send over plain HTTP, so login would
+      # silently fail. The upstream .env-example sets both
+      # of these to 0; this package does the same.
+      - USE_INTERNAL_HTTPS=0
+      - USE_SECURE_SESSION_COOKIE=0
+      # SPARKY_DEMO is deliberately NOT set: setting it to
+      # "Yes" seeds dummy accounts and transactions into a
+      # fresh database (py_db/init_db.py). Do not add it.
+      # SIMPLEFIN_TOKEN is deliberately NOT set: bank sync
+      # is off by default (see the .lang and the AppSpec
+      # api_disclosure). Setting it would make the app claim
+      # a SimpleFin access URL and fetch bank data every 4
+      # hours via its scheduler.
+    # user: "1000:1000" is DELIBERATE (V1 remediation).
+    # The upstream dockerfile (lowercase name, repo root)
+    # sets no USER (the image runs as root by default), so
+    # the compose pins the non-root uid 1000. The image is
+    # python:3.13.2-slim-bookworm based; the only writes are
+    # under /private (database, access URL file, sync temp
+    # files, credentials file), which the TOS data folder
+    # provides. No privileged mode, host networking or
+    # device access is needed. This non-root user is
+    # disclosed in the .lang in all 26 languages and in
+    # the submission Remarks. (Live boot check must still
+    # confirm the app starts and writes as uid 1000 with
+    # the chroot harness: the image WORKDIR /SparkyBudget
+    # is root-owned in the image, so the check must prove
+    # the mounted /private folder is what the app writes
+    # to, and that the scheduler subprocess also runs as
+    # uid 1000.)
+    user: "1000:1000"
+    # Entrypoint wrapper (same idiom as certimate /
+    # nanote): the upstream .env-example documents the
+    # fixed default login Sparky/Sparky (py_utils/auth.py
+    # reads SPARKY_USER / SPARKY_PASS, defaulting to
+    # Sparky/Sparky when unset), and the Flask session
+    # secret FLASK_SECRET_KEY falls back to a random key
+    # regenerated on every start when unset
+    # (SparkyBudget.py), which would invalidate all
+    # sessions on every restart. This wrapper therefore
+    # generates, on first start only, a random username
+    # (sparky- + 12 lowercase alphanumerics), a random
+    # 24-character password and a random 64-hex-char
+    # session secret, stores them as /private/credentials.txt
+    # (mode 600, never printed to the log) and exports
+    # them to the server; on later starts the stored
+    # values are reused, so sessions survive restarts and
+    # a password changed in the app is never reset by this
+    # package. To rotate the credentials, stop the app,
+    # delete credentials.txt and start the app again (the
+    # old password is then lost, so change it in the app
+    # first if it is still known). The wrapper then execs
+    # the image's own entrypoint (./entrypoint.sh: starts
+    # the scheduler subprocess, then gunicorn on :5000).
+    # One-time database pre-initialization (fresh-install
+    # race fix, verified 2026-12-17): SparkyBudget:app
+    # calls initialize_database() at import, and gunicorn
+    # starts 4 workers that all import it at once. On a
+    # fresh data folder they race each other: one worker
+    # creates the tables while another runs the v0.19-v0.21
+    # upgrade scripts against the half-built schema (or
+    # creates D_DB twice), and every worker dies with
+    # "no such table: main.stg_transaction" / "table D_DB
+    # already exists" / "cannot commit - no transaction is
+    # active", so the server never starts -- and a restart
+    # cannot recover, because the database is left
+    # half-initialized at v0.17 and the same race repeats.
+    # Initializing here, single-process, leaves the
+    # database fully upgraded, after which the workers
+    # only read the version and start cleanly. Three
+    # quirks of upstream's initialize_database() shape
+    # the loop below: (1) it runs upgrades only when the
+    # database already exists, so the first import only
+    # creates the empty database at v0.18; (2) each
+    # upgrade runs BEGIN TRANSACTION, then executescript(),
+    # then COMMIT -- but on this image's Python 3.13,
+    # executescript() already commits the script, so the
+    # trailing COMMIT always raises "cannot commit - no
+    # transaction is active" even though the script's
+    # changes persist (verified directly against the
+    # image's sqlite3). One import therefore advances the
+    # version by exactly one upgrade step and then raises;
+    # the loop tolerates that (|| true) and repeats until
+    # the version is stable, then one final import must
+    # exit cleanly (no pending upgrades) or the container
+    # fails fast instead of starting a doomed gunicorn.
+    # (3) The loop repeats until stable, so a future
+    # upstream release with more upgrade scripts is
+    # handled too. Pre-init output goes to
+    # /private/db-init.log so the expected upgrade
+    # tracebacks do not pollute the server log.
+    # Importing the app binds no port and starts no threads.
+    # GUNICORN_CMD_ARGS=--no-control-socket: gunicorn 25
+    # creates a control socket (gunicorn.ctl) in the
+    # working directory, which is root-owned in the image,
+    # so uid 1000 gets "Control server error: [Errno 13]
+    # Permission denied" on every start. The socket is not
+    # needed here, so it is disabled (non-fatal noise).
+    # The image is python:3.13.2-slim-bookworm based, so
+    # /bin/sh (dash) and the tools used here (tr, head,
+    # od, chmod, mv) exist in the image -- to be confirmed
+    # by the live boot check.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        if [ ! -s /private/credentials.txt ]; then
+          umask 077
+          {
+            echo "# SparkyBudget login credentials, generated on first start."
+            echo "# Keep this file safe. To rotate, stop the app, delete this"
+            echo "# file and start the app again (the old password is then lost)."
+            echo "SPARKY_USER=sparky-$(tr -dc 'a-z0-9' < /dev/urandom | head -c 12)"
+            echo "SPARKY_PASS=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)"
+            echo "FLASK_SECRET_KEY=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          } > /private/credentials.txt.tmp
+          chmod 600 /private/credentials.txt.tmp
+          mv /private/credentials.txt.tmp /private/credentials.txt
+        fi
+        set -a
+        . /private/credentials.txt
+        set +a
+        export SPARKY_USER SPARKY_PASS FLASK_SECRET_KEY
+        export GUNICORN_CMD_ARGS="--no-control-socket"
+        DBV=""
+        for _ in 1 2 3 4 5 6; do
+          python3 -c "import SparkyBudget" >>/private/db-init.log 2>&1 || true
+          NEWV=$(python3 -c "import sqlite3; print(sqlite3.connect('/private/db/SparkyBudget.db').execute('SELECT DB_VERSION FROM D_DB ORDER BY rowid DESC LIMIT 1').fetchone()[0])")
+          if [ "$NEWV" = "$DBV" ]; then break; fi
+          DBV="$NEWV"
+        done
+        python3 -c "import SparkyBudget" >>/private/db-init.log 2>&1 || { echo "database initialization did not converge (see /private/db-init.log)"; exit 1; }
+        exec ./entrypoint.sh
+    # Healthcheck: the image ships no HEALTHCHECK and the
+    # app has no dedicated health endpoint (all routes
+    # require login), but GET /login renders the login page
+    # and answers 200 without credentials, so this package
+    # probes it with the image's own python3 (the base
+    # image is python:3.13.2-slim-bookworm; no curl or wget
+    # is installed). CONDITIONAL: the live boot check must
+    # confirm that GET /login answers 200 once gunicorn is
+    # up. If the probe cannot be made to work, drop the
+    # healthcheck and declare a healthcheck_exemption in
+    # the AppSpec instead (same idiom as gatus).
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/login', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19458
+    protocol: http
