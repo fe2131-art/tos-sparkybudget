@@ -96,7 +96,7 @@ services:
     # generates, on first start only, a random username
     # (sparky- + 12 lowercase alphanumerics), a random
     # 24-character password and a random 64-hex-char
-    # session secret, stores them as /private/credentials.txt
+    # session secret, stores them as credentials.txt in the data folder
     # (mode 600, never printed to the log) and exports
     # them to the server; on later starts the stored
     # values are reused, so sessions survive restarts and
@@ -153,51 +153,20 @@ services:
     # needed here, so it is disabled (non-fatal noise).
     # The image is python:3.13.2-slim-bookworm based, so
     # /bin/sh (dash) and the tools used here (tr, head,
-    # od, chmod, mv) exist in the image -- to be confirmed
-    # by the live boot check.
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        set -e
-        if [ ! -s /private/credentials.txt ]; then
-          umask 077
-          {
-            echo "# SparkyBudget login credentials, generated on first start."
-            echo "# Keep this file safe. To rotate, stop the app, delete this"
-            echo "# file and start the app again (the old password is then lost)."
-            echo "SPARKY_USER=sparky-$(tr -dc 'a-z0-9' < /dev/urandom | head -c 12)"
-            echo "SPARKY_PASS=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)"
-            echo "FLASK_SECRET_KEY=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-          } > /private/credentials.txt.tmp
-          chmod 600 /private/credentials.txt.tmp
-          mv /private/credentials.txt.tmp /private/credentials.txt
-        fi
-        set -a
-        . /private/credentials.txt
-        set +a
-        export SPARKY_USER SPARKY_PASS FLASK_SECRET_KEY
-        export GUNICORN_CMD_ARGS="--no-control-socket"
-        DBV=""
-        for _ in 1 2 3 4 5 6; do
-          python3 -c "import SparkyBudget" >>/private/db-init.log 2>&1 || true
-          NEWV=$(python3 -c "import sqlite3; print(sqlite3.connect('/private/db/SparkyBudget.db').execute('SELECT DB_VERSION FROM D_DB ORDER BY rowid DESC LIMIT 1').fetchone()[0])")
-          if [ "$NEWV" = "$DBV" ]; then break; fi
-          DBV="$NEWV"
-        done
-        python3 -c "import SparkyBudget" >>/private/db-init.log 2>&1 || { echo "database initialization did not converge (see /private/db-init.log)"; exit 1; }
-        exec ./entrypoint.sh
-    # Healthcheck: the image ships no HEALTHCHECK and the
-    # app has no dedicated health endpoint (all routes
-    # require login), but GET /login renders the login page
-    # and answers 200 without credentials, so this package
-    # probes it with the image's own python3 (the base
-    # image is python:3.13.2-slim-bookworm; no curl or wget
-    # is installed). CONDITIONAL: the live boot check must
-    # confirm that GET /login answers 200 once gunicorn is
-    # up. If the probe cannot be made to work, drop the
-    # healthcheck and declare a healthcheck_exemption in
-    # the AppSpec instead (same idiom as gatus).
+    # od, chmod, mv, touch, mkdir, cp, sed, grep) exist in the image -- to be confirmed
+    # by the live boot check. D18 (2026-12-21 review): TOS may create
+    # the app data folder root-owned, so /private can be unwritable for
+    # uid 1000 and the old wrapper died at `> /private/credentials.txt.tmp`
+    # (exit 2, restart loop). The wrapper now probes writability first
+    # and, when /private is not writable, falls back to a live dir
+    # /tmp/sparky-live: the app tree is copied to /tmp/sparky-live/app
+    # and run from there    # (the app derives its data dir from its own __file__ location and
+    # the scheduler hardcodes /private, so the dir cannot be redirected
+    # with a variable), readable existing files are imported once, and
+    # the scheduler's hardcoded paths are patched in the copy only.
+    # Data in the live dir survives container restarts but not app
+    # reinstalls (disclosed in the .lang, api_disclosure and Remarks).
+    entrypoint: ["/bin/sh", "-c", "set -e\n# D18 (2026-12-21 review): TOS may create the app data folder root-owned,\n# so /private can be unwritable for uid 1000 and the old wrapper died at\n# `> /private/credentials.txt.tmp` (exit 2, restart loop). Probe first.\nif touch /private/.writetest 2>/dev/null; then\n  rm -f /private/.writetest\n  DATA=/private\n  APPDIR=/SparkyBudget\nelse\n  # Live-dir fallback: the app derives its data dir from its own __file__\n  # location (SparkyBudget.py) and the scheduler hardcodes /private, so the\n  # data dir cannot be redirected with a variable. Copy the app tree one\n  # level down ($LIVE/app) and run from there, so the derived data dir\n  # lands exactly on $LIVE/private (dirname(dirname(__file__)) is the\n  # live dir itself); the scheduler's hardcoded paths are patched in the\n  # copy only. Readable existing files are imported once (marker\n  # $LIVE/.imported, so a restart never re-imports stale /private files\n  # over live data). Data in the live dir survives container restarts but\n  # not app reinstalls (disclosed in the .lang, api_disclosure and Remarks).\n  LIVE=/tmp/sparky-live\n  mkdir -p \"$LIVE/app\" \"$LIVE/private\"\n  cp -a /SparkyBudget/. \"$LIVE/app/\"\n  if [ ! -f \"$LIVE/.imported\" ]; then\n    cp -a /private/. \"$LIVE/private/\" 2>/dev/null || true\n    chmod -R u+rwX \"$LIVE/private\" 2>/dev/null || true\n    touch \"$LIVE/.imported\"\n  fi\n  sed -i -e \"s|'/private/db/SparkyBudget.db'|'$LIVE/private/db/SparkyBudget.db'|g\" -e \"s|'/private'|'$LIVE/private'|g\" \"$LIVE/app/py_utils/scheduler.py\"\n  if grep -q \"'/private'\" \"$LIVE/app/py_utils/scheduler.py\"; then echo \"scheduler patch failed: /private still hardcoded\"; exit 1; fi\n  DATA=\"$LIVE/private\"\n  APPDIR=\"$LIVE/app\"\n  echo \"D18 fallback: /private not writable, running from live dir $LIVE (data will not survive app reinstall)\"\nfi\ncd \"$APPDIR\"\nif [ ! -s \"$DATA/credentials.txt\" ]; then\n  umask 077\n  {\n    echo \"# SparkyBudget login credentials, generated on first start.\"\n    echo \"# Keep this file safe. To rotate, stop the app, delete this\"\n    echo \"# file and start the app again (the old password is then lost).\"\n    echo \"SPARKY_USER=sparky-$(tr -dc 'a-z0-9' < /dev/urandom | head -c 12)\"\n    echo \"SPARKY_PASS=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)\"\n    echo \"FLASK_SECRET_KEY=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n')\"\n  } > \"$DATA/credentials.txt.tmp\"\n  chmod 600 \"$DATA/credentials.txt.tmp\"\n  mv \"$DATA/credentials.txt.tmp\" \"$DATA/credentials.txt\"\nfi\nset -a\n. \"$DATA/credentials.txt\"\nset +a\nexport SPARKY_USER SPARKY_PASS FLASK_SECRET_KEY\nexport GUNICORN_CMD_ARGS=\"--no-control-socket\"\nDBV=\"\"\nfor _ in 1 2 3 4 5 6; do\n  python3 -c \"import SparkyBudget\" >>\"$DATA/db-init.log\" 2>&1 || true\n  NEWV=$(python3 -c \"import sqlite3; print(sqlite3.connect('$DATA/db/SparkyBudget.db').execute('SELECT DB_VERSION FROM D_DB ORDER BY rowid DESC LIMIT 1').fetchone()[0])\" 2>/dev/null || echo \"\")\n  if [ \"$NEWV\" = \"$DBV\" ]; then break; fi\n  DBV=\"$NEWV\"\ndone\npython3 -c \"import SparkyBudget\" >>\"$DATA/db-init.log\" 2>&1 || { echo \"database initialization did not converge (see $DATA/db-init.log)\"; exit 1; }\nexec ./entrypoint.sh\n"]
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/login', timeout=5)"]
       interval: 30s
